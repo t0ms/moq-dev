@@ -507,10 +507,11 @@ impl DialTarget {
 /// Keep the advertised identity separate from the temporary credential on each dial URL.
 fn lan_addresses(id: &str, urls: &mut [Url], credential: &str) -> anyhow::Result<(PeerKey, Option<u64>)> {
 	anyhow::ensure!(!urls.is_empty(), "peer advertised no reachable address");
-	// A node URL doubles as the id. An instance id can also look like a URL.
-	configured_url(id)?;
+	// The advertised node URL is the sole address when present. Without it
+	// the id is an opaque mDNS instance, which need not parse as a host.
 	let mut cost = None;
 	for url in urls {
+		normalize_peer(url)?;
 		cost = cost.or(take_cost(url)?);
 		strip_jwt(url);
 		url.set_path(&format!("{CLUSTER_PATH}/{credential}"));
@@ -1112,11 +1113,11 @@ pub struct Config {
 impl Config {
 	/// Validate the advertised address before logging configuration or publishing it.
 	pub(crate) fn lan_node(&self) -> anyhow::Result<Option<Url>> {
-		self.node
-			.as_deref()
-			.map(configured_url)
-			.transpose()
-			.context("invalid --cluster-node")
+		let Some(node) = &self.node else { return Ok(None) };
+		let url = peer_url(node).context("invalid --cluster-node")?;
+		// Discovery compares the advertised spelling to pick which side dials.
+		normalize_peer(&mut url.clone()).context("invalid --cluster-node")?;
+		Ok(Some(url))
 	}
 
 	/// Whether this relay dials a static or API peer other than itself.
@@ -3601,12 +3602,17 @@ fn peer_url(peer: &str) -> anyhow::Result<Url> {
 /// Only discovery can supply a LAN credential, separately from the peer identity.
 fn configured_url(peer: &str) -> anyhow::Result<Url> {
 	let mut url = peer_url(peer)?;
-	key::normalize(&mut url);
+	normalize_peer(&mut url)?;
+	Ok(url)
+}
+
+fn normalize_peer(url: &mut Url) -> anyhow::Result<()> {
+	key::normalize(url);
 	anyhow::ensure!(
 		!Cluster::is_lan_path(url.path()),
 		"the /.cluster path is reserved for LAN discovery"
 	);
-	Ok(url)
+	Ok(())
 }
 
 /// Whether a peer string uses the released bare-host / `host:port` form rather

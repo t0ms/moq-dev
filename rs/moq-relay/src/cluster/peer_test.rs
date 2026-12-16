@@ -27,3 +27,12 @@ fn reserved_paths_never_become_peer_identities() {
 		);
 	}
 }
+
+#[test]
+fn lan_instance_is_opaque_even_when_all_digits() {
+	let id = "4031928374650192";
+	let mut urls = [Url::parse("moqt://192.0.2.1:4443").unwrap()];
+	let (key, _) = lan_addresses(id, &mut urls, "proof").unwrap();
+	assert_eq!(key.to_string(), id);
+	assert_eq!(urls[0].path(), "/.cluster/proof");
+}

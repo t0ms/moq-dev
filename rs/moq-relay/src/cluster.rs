@@ -28,6 +28,7 @@ pub mod api;
 mod key;
 pub mod listen;
 
+pub use crate::nodes::{PeerConnection, PeerSnapshot, PeerState, Peers};
 pub(crate) use key::PeerKey;
 
 /// The request path prefix a LAN mesh dial presents, marking it as a peer rather
@@ -109,7 +110,7 @@ impl std::fmt::Debug for Peer {
 	/// Redact credentials: [`crate::Config::load`] traces the whole resolved config,
 	/// so a derived `Debug` would print cluster credentials into logs.
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		let url = peer_url(&self.url).ok();
+		let url = configured_url(&self.url).ok();
 		f.debug_struct("Peer")
 			.field("url", &url.as_ref().map(moq_tokio::RedactedUrl::new))
 			.field("cost", &self.cost)
@@ -429,9 +430,7 @@ impl DialTarget {
 	/// Mixing the two (object policy plus URL params) is rejected rather than
 	/// given a precedence a migration could silently get wrong.
 	fn from_peer(peer: &Peer) -> anyhow::Result<Self> {
-		let mut url = peer_url(&peer.url)?;
-		// Spellings that share a key dial alike, so they never conflict.
-		key::normalize(&mut url);
+		let mut url = configured_url(&peer.url)?;
 		let has_cost = url.query_pairs().any(|(key, _)| key == "cost");
 		// An empty `?jwt=` counts as absent, as `moq auth serve` reads it.
 		let inline = url
@@ -489,19 +488,9 @@ impl DialTarget {
 	/// routes ranked at `priority`.
 	fn from_lan_peer(peer: &moq_tokio::mdns::Peer, priority: origin::Priority) -> anyhow::Result<Self> {
 		let mut urls = peer.urls();
-		anyhow::ensure!(!urls.is_empty(), "peer advertised no reachable address");
-		let mut cost = None;
-		for url in &mut urls {
-			if cost.is_none() {
-				cost = take_cost(url)?;
-			} else {
-				let _ = take_cost(url)?;
-			}
-			strip_jwt(url);
-			url.set_path(&format!("{CLUSTER_PATH}/{}", peer.credential));
-		}
+		let (key, cost) = lan_addresses(&peer.id, &mut urls, &peer.credential)?;
 		Ok(Self {
-			key: PeerKey::canonicalize(&peer.id),
+			key,
 			url: urls[0].clone(),
 			urls,
 			cost,
@@ -513,6 +502,20 @@ impl DialTarget {
 			token: None,
 		})
 	}
+}
+
+/// Keep the advertised identity separate from the temporary credential on each dial URL.
+fn lan_addresses(id: &str, urls: &mut [Url], credential: &str) -> anyhow::Result<(PeerKey, Option<u64>)> {
+	anyhow::ensure!(!urls.is_empty(), "peer advertised no reachable address");
+	// A node URL doubles as the id. An instance id can also look like a URL.
+	configured_url(id)?;
+	let mut cost = None;
+	for url in urls {
+		cost = cost.or(take_cost(url)?);
+		strip_jwt(url);
+		url.set_path(&format!("{CLUSTER_PATH}/{credential}"));
+	}
+	Ok((PeerKey::canonicalize(id), cost))
 }
 
 /// Parse a complete dynamic peer list before mutating the live dial set. A bad
@@ -1107,6 +1110,15 @@ pub struct Config {
 }
 
 impl Config {
+	/// Validate the advertised address before logging configuration or publishing it.
+	pub(crate) fn lan_node(&self) -> anyhow::Result<Option<Url>> {
+		self.node
+			.as_deref()
+			.map(configured_url)
+			.transpose()
+			.context("invalid --cluster-node")
+	}
+
 	/// Whether this relay dials a static or API peer other than itself.
 	pub(crate) fn dials_statics(&self) -> bool {
 		let own = self.node.as_deref().map(PeerKey::canonicalize);
@@ -1460,7 +1472,7 @@ impl Started {
 			state.shared_client = Some(*dial);
 		}
 		let critical = self.cluster.shared.critical.clone();
-		let dialers = self.cluster.shared.dialers.clone();
+		let cluster = self.cluster.clone();
 		let work = async move {
 			match self.work {
 				Some(work) => {
@@ -1475,7 +1487,7 @@ impl Started {
 			res = &mut work => res,
 			err = critical.failed() => Err(err),
 		};
-		let closing = dialers.close();
+		let closing = cluster.begin_close();
 		drop(work);
 		closing.await;
 		result
@@ -2068,6 +2080,15 @@ impl Cluster {
 		limits.receive_rate = caps.receive_rate;
 		limits.send_rate = caps.send_rate;
 		limits
+	}
+
+	/// Observe configured outbound peers as the running cluster applies changes.
+	/// Read [the current snapshot](Peers::snapshot) or await [changes](Peers::changed).
+	/// [Closing](Self::close) the cluster clears the snapshot and ends all observers.
+	///
+	/// Includes static, API, programmatic and LAN dials. Accepted sessions are excluded.
+	pub fn peers(&self) -> Peers {
+		self.shared.nodes.observer()
 	}
 
 	/// The origin ID used by this relay on the wire.
@@ -2684,7 +2705,9 @@ impl Cluster {
 
 	/// Issue the close before the relay drops its running mesh.
 	pub(crate) fn begin_close(&self) -> impl Future<Output = ()> + use<> {
-		self.shared.dialers.close()
+		let closing = self.shared.dialers.close();
+		self.shared.nodes.close();
+		closing
 	}
 
 	/// Validate the cluster config and bind anything that can fail, returning a
@@ -2780,7 +2803,7 @@ impl Cluster {
 					.expect("--cluster-lan needs Cluster::with_advertise");
 				let secret = self.shared.config.lan.secret.as_deref();
 				let app = self.shared.config.lan.app.clone().unwrap_or_default();
-				Some(lan_discovery(advertise, node.as_deref(), secret, app).await?)
+				Some(lan_discovery(advertise, self.shared.config.lan_node()?, secret, app).await?)
 			}
 			false => None,
 		};
@@ -2917,7 +2940,7 @@ impl Cluster {
 					let target = match DialTarget::from_lan_peer(&peer, priority) {
 						Ok(target) => target,
 						Err(err) => {
-							tracing::warn!(%err, peer = %peer.id, "LAN peer advertised nothing reachable; skipping");
+							tracing::warn!(%err, "invalid LAN peer advertisement; skipping");
 							continue;
 						}
 					};
@@ -3190,12 +3213,6 @@ impl Cluster {
 		dial: &crate::nodes::Dial,
 		connected: &mut bool,
 	) -> anyhow::Result<()> {
-		// A LAN peer's URL carries its mDNS credential in the path, so neither the log
-		// line nor the node label below may show the raw URL.
-		let first = addrs.as_slice().first().expect("Addrs is non-empty").url();
-		let redacted = moq_tokio::RedactedUrl::new(first);
-		tracing::info!(url = %redacted, "dialing cluster peer");
-
 		// LAN peers need their own fingerprint, even on a shared listener.
 		let shared_client = match &*self.shared.dialers.lock() {
 			DialersPhase::Open(state) if !target.lan => state.shared_client.clone(),
@@ -3455,7 +3472,7 @@ impl Cluster {
 /// generated, node URL when configured, secret when shared.
 async fn lan_discovery(
 	advertise: &LanAdvertise,
-	node: Option<&str>,
+	node: Option<Url>,
 	secret: Option<&std::path::Path>,
 	app: moq_tokio::mdns::App,
 ) -> anyhow::Result<moq_tokio::mdns::Discovery> {
@@ -3463,8 +3480,7 @@ async fn lan_discovery(
 	if let Some(fingerprint) = &advertise.fingerprint {
 		config = config.with_fingerprint(fingerprint.clone());
 	}
-	if let Some(node) = node {
-		let url = peer_url(node)?;
+	if let Some(url) = node {
 		// The advertisement is multicast in the clear. The secret authenticates the
 		// record, it does not hide it, so anything in the query is handed to every
 		// listener on the network.
@@ -3582,6 +3598,17 @@ fn peer_url(peer: &str) -> anyhow::Result<Url> {
 	Url::parse(&format!("https://{peer}/")).context("invalid cluster peer host")
 }
 
+/// Only discovery can supply a LAN credential, separately from the peer identity.
+fn configured_url(peer: &str) -> anyhow::Result<Url> {
+	let mut url = peer_url(peer)?;
+	key::normalize(&mut url);
+	anyhow::ensure!(
+		!Cluster::is_lan_path(url.path()),
+		"the /.cluster path is reserved for LAN discovery"
+	);
+	Ok(url)
+}
+
 /// Whether a peer string uses the released bare-host / `host:port` form rather
 /// than a full URL. Used so [`Config::deprecated`] can refuse
 /// `--cluster-connect` entries that still use it.
@@ -3651,6 +3678,9 @@ impl Cluster {
 
 #[cfg(test)]
 mod model;
+
+#[cfg(test)]
+mod peer_test;
 
 #[cfg(test)]
 mod tests {
@@ -4768,20 +4798,21 @@ mod tests {
 	/// once the peer leaves the dial set.
 	#[tokio::test]
 	async fn mesh_keeps_peer_history_until_the_peer_is_removed() {
-		let (mut mesh, _commands) = test_mesh();
+		let (mut mesh, commands) = test_mesh();
 		let api = |peer: &str| {
 			let target = DialTarget::parse(peer).unwrap();
 			DialCommand::Api(HashMap::from([(target.key.clone(), target)]))
 		};
-		let nodes = mesh.cluster.shared.nodes.clone();
-
+		let mut peers = mesh.cluster.peers();
+		let logs = crate::connection::logs::Logs::default();
+		let _capture = logs.capture();
 		mesh.apply(api("https://peer.example/?cost=1"));
-		let snapshot = nodes.snapshot();
-		assert_eq!(snapshot.nodes.len(), 1, "listed before its first attempt");
-		assert!(snapshot.nodes[0].last_connected_seconds_ago.is_none());
+		let snapshot = peers.changed().await.unwrap();
+		assert_eq!(snapshot.peers.len(), 1, "listed before its first attempt");
+		assert!(snapshot.peers[0].last_connected.is_none());
 
 		// Stand in for the dial task's own session, which these unpolled tasks never open.
-		let session = nodes.dial(&key("https://peer.example/"));
+		let session = mesh.cluster.shared.nodes.dial(&key("https://peer.example/"));
 		session.observe(
 			0,
 			&moq_tokio::connection::Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]),
@@ -4791,12 +4822,27 @@ mod tests {
 		mesh.apply(api("https://peer.example/?cost=2"));
 		assert_eq!(mesh.dialed.tasks.len(), 1, "the cost change replaced the dial");
 		assert!(
-			nodes.snapshot().nodes[0].last_connected_seconds_ago.is_some(),
+			peers.changed().await.unwrap().peers[0].last_connected.is_some(),
 			"a replaced dial keeps its history"
 		);
 
+		Cluster::apply_peer_list(
+			vec![
+				Peer::new("https://new.example"),
+				Peer::new("https://peer.example//.cluster/private"),
+			],
+			&commands,
+		);
+		assert!(commands.is_empty());
+		assert!(peers.changed().now_or_never().is_none());
+		assert_eq!(peers.snapshot().peers[0].url, "https://peer.example/");
+		assert!(logs.text().contains("invalid cluster.api.url peer list"));
+		assert!(!logs.text().contains("private"));
 		mesh.apply(DialCommand::Api(HashMap::new()));
-		assert!(nodes.snapshot().nodes.is_empty(), "a removed peer takes its history");
+		assert!(
+			peers.changed().await.unwrap().peers.is_empty(),
+			"a removed peer takes its history"
+		);
 	}
 
 	/// Once the relay drains, no source change replaces, releases, or adds a dial, so
@@ -5247,17 +5293,17 @@ mod tests {
 		);
 	}
 
-	/// A LAN dial presents the peer's credential on the mesh path and drops
-	/// `?jwt=` even when the advertised node URL carried one.
 	#[test]
-	fn lan_dial_urls_carry_the_credential_not_the_token() {
-		let mut url = Url::parse("https://relay.example.com/anon?jwt=secret&cost=2").expect("url");
-		let cost = take_cost(&mut url).expect("cost");
-		strip_jwt(&mut url);
-		url.set_path(&format!("{CLUSTER_PATH}/theirs"));
-		assert_eq!(cost, Some(2));
-		assert_eq!(url.path(), "/.cluster/theirs");
-		assert!(!url.query().unwrap_or("").contains("jwt"));
+	fn lan_credential_rotation_keeps_the_advertised_identity() {
+		let id = "https://relay.example.com/anon?jwt=secret&cost=2";
+		for credential in ["first", "second"] {
+			let mut urls = [Url::parse(id).unwrap()];
+			let (key, cost) = lan_addresses(id, &mut urls, credential).unwrap();
+			assert_eq!(key.to_string(), "https://relay.example.com/anon");
+			assert_eq!(cost, Some(2));
+			assert_eq!(urls[0].path(), format!("/.cluster/{credential}"));
+			assert!(urls[0].query().is_none());
+		}
 	}
 
 	#[test]
@@ -5840,7 +5886,11 @@ mod tests {
 		let cluster = new_cluster(Config::default())
 			.expect("cluster")
 			.with_connect(Default::default(), Default::default());
-		let target = DialTarget::parse("ftp://peer.example/").unwrap();
+		let logs = crate::connection::logs::Logs::default();
+		let _capture = logs.capture();
+		let mut target = DialTarget::parse("ftp://peer.example/").unwrap();
+		target.lan = true;
+		target.url.set_path("/.cluster/private");
 		let own = tokio::sync::watch::Sender::new(None);
 		let credential = Credential::new(&target, own.subscribe(), &no_token());
 		let dial = cluster.shared.nodes.dial(&target.key);
@@ -5851,6 +5901,9 @@ mod tests {
 		.await
 		.expect("an undialable peer is still being redialed")
 		.expect("skipped");
+		let text = logs.text();
+		assert!(text.contains("can't be dialed"), "{text}");
+		assert!(!text.contains("private"), "{text}");
 	}
 
 	/// A start that fails binds no dial socket, so a corrected start on the same
